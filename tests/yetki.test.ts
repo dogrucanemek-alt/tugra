@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { akisOku } from "../src/akis.js";
 import { olguOner } from "../src/arama.js";
+import { toplayiciCalistir } from "../src/toplayici.js";
 import {
   aSeviyeleriOku,
   fazlaYetki,
@@ -309,6 +310,39 @@ describe("MULTI Faz 2 — yetki kutusu", () => {
     expect(r.izin).toBe(true);
     if (!r.izin) throw new Error("izin bekleniyordu");
     const ham = readFileSync(join(kasa, r.yol), "utf8");
+    expect(ham).toMatch(/^verified:\s*(null|~)\s*$/m);
+    expect(ham).not.toMatch(/^verified:\s*\d{4}-/m);
+  });
+
+  it("K2: toplayici taslagi da 'bugun dogrulanmis' dogmaz — dogrulandi null", () => {
+    // olgu_oner yolu null yazar. Toplayıcı aynı sözü bozuyordu: işin bittiği
+    // günü doğrulanma tarihi diye yazıyordu. Taslak üretmek doğrulama değildir.
+    const root = tempKok();
+    kokler.push(root);
+    const akis = join(root, "akis");
+    const kasa = join(root, "kasa");
+    const kayit = join(root, "kayit");
+    mkdirSync(akis, { recursive: true });
+    writeFileSync(
+      join(akis, "k2-gun-degil.jsonl"),
+      JSON.stringify({
+        v: 1,
+        ts: "2026-06-18T15:30:00.000Z",
+        ajan: "olcer@t",
+        is: "k2-is",
+        eylem: "yazma",
+        durum: "bitti",
+        not: "bitti",
+      }) + "\n",
+      "utf8",
+    );
+    const s = toplayiciCalistir({
+      akisKok: akis,
+      kasaKok: kasa,
+      kayitKok: kayit,
+    });
+    expect(s.oneriler).toHaveLength(1);
+    const ham = readFileSync(join(kasa, s.oneriler[0]!), "utf8");
     expect(ham).toMatch(/^verified:\s*(null|~)\s*$/m);
     expect(ham).not.toMatch(/^verified:\s*\d{4}-/m);
   });
