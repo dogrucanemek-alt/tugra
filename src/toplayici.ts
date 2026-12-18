@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import { akisKonumu, akisOku, type AkisOlay } from "./akis.js";
+import { akisKonumu, akisOku, type AkisKonum, type AkisOlay } from "./akis.js";
 import { olguDosyaMetni } from "./dosya.js";
 import { konuBelirleFromGirdi } from "./konu.js";
 import {
@@ -42,10 +42,28 @@ export interface Yakinlik {
   isler: string[];
 }
 
+/** Taslağa giren bir olaya adres kurulamadı. `neden` sabittir; dosya adı oraya yazılmaz. */
+export type AdresNedeni = "konum yok" | "dosya adı adrese konamıyor";
+
+export interface YazilamayanOlay {
+  ajan: string;
+  is: string;
+  ts: string;
+  /** Akış dizinindeki dosya adı. Kontrol karakteri varsa alan yoktur. */
+  dosya?: string;
+  satir?: number;
+  neden: AdresNedeni;
+}
+
 export interface ToplayiciSonuc {
   anlik: AnlikAjan[];
   yakinlik: Yakinlik[];
   oneriler: string[];
+  /**
+   * Yazılmayan taslaklar. Boş dizi: ya taslak yoktu ya da hepsinin her olayı
+   * adreslendi. Kısmi kaynak listesiyle taslak yazılmaz.
+   */
+  yazilamayan: YazilamayanOlay[];
   kayitYolu: string;
   olaySayisi: number;
   atlanan: number;
@@ -103,30 +121,151 @@ function isOlaylari(olaylar: AkisOlay[], is: string, ajan?: string): AkisOlay[] 
   );
 }
 
+const DOSYA_UST = 180;
+const ALINDI_HAM_UST = 200;
+const AKIS_ON_EK = "akis://";
+
 /**
- * Adres `akis://<dosya>#<fizikselSatır>`. Dosya adı ve satır olayın
- * gövdesinden değil, akisOku'nun bağladığı konumdan gelir. `#0` ve
- * süzülmüş sıra yedekleri yok: konum yoksa kaynak da yok.
+ * Adres `akis://<dosya>#<fizikselSatır>`. Dosya ve satır olayın gövdesinden
+ * değil, akisOku'nun bağladığı konumdandır. `#0` ve süzülmüş sıra yok.
+ *
+ * Kodlama: UTF-8 yüzde-kodlaması, `encodeURIComponent`. Dosya adı olduğu gibi
+ * yazılır yalnız tek taban adıysa, `.jsonl` ise, `..` / ayırıcı / kontrol
+ * karakteri / boşluk / `#` içermiyorsa ve `%` yoksa. Diğer güvenli adlar
+ * kodlanır.
+ *
+ * Neden: `#` satır ayırıcıdır, boşluk tek parça değildir, `%` kaçışın
+ * kendisidir. `%` literal kalırsa `eski gun.jsonl` (`%20`) ile adı
+ * `eski%20gun.jsonl` olan dosya aynı yazıma düşer; yüzde `%25` olur.
+ * Okur bir kez çözer ve yalnız kanonik yazımı (`encodeURIComponent` ile aynı,
+ * onaltılık büyük harf) kabul eder. Çözülen ad `..`, ayırıcı veya kontrol
+ * karakteri taşıyorsa reddedilir; adres akış dizininin dışına çıkamaz.
+ * `%` içermeyen eski adresler (`akis://2026-11-11.jsonl#5`) aynen çözülür.
+ * Kaçışı tamamlanmayan eski bir ad (`100%.jsonl`) literal kalır.
  */
-function akisDosyasiGuvenli(ad: string): boolean {
-  if (ad.length < 1 || ad.length > 180) return false;
-  if (basename(ad) !== ad) return false;
+function ayiriciVar(ad: string): boolean {
+  return ad.includes("/") || ad.includes("\\") || basename(ad) !== ad;
+}
+
+function kontrolVar(ad: string): boolean {
+  return /[\u0000-\u001F\u007F]/.test(ad);
+}
+
+/** Çözülen gerçek ad. Boşluk, `#` ve `%` serbest; dizin kaçışı değil. */
+function dosyaAdreslenebilir(ad: string): boolean {
+  if (ad.length < 1 || ad.length > DOSYA_UST) return false;
+  if (ayiriciVar(ad)) return false;
   if (!ad.endsWith(".jsonl")) return false;
-  if (ad.includes("#") || ad.includes("..")) return false;
-  if (/[\u0000-\u001F\u007F]/.test(ad)) return false;
-  if (/\s/.test(ad)) return false;
+  if (ad.includes("..")) return false;
+  if (kontrolVar(ad)) return false;
   return true;
 }
 
-function olayKaynagi(o: AkisOlay): Kaynak | null {
+/** Eski kural: boşluk ve `#` da yok. `%` durabilir; eski taslaklar öyle yazıldı. */
+function dosyaHamGuvenli(ad: string): boolean {
+  return dosyaAdreslenebilir(ad) && !/[\s#]/.test(ad);
+}
+
+function dosyaOlduguGibi(ad: string): boolean {
+  return dosyaHamGuvenli(ad) && !ad.includes("%");
+}
+
+function akisAdresiYaz(dosya: string, satir: number): string | null {
+  if (!Number.isSafeInteger(satir) || satir < 1) return null;
+  if (dosyaOlduguGibi(dosya)) return `${AKIS_ON_EK}${dosya}#${satir}`;
+  if (!dosyaAdreslenebilir(dosya)) return null;
+  let kod: string;
+  try {
+    kod = encodeURIComponent(dosya);
+  } catch {
+    return null;
+  }
+  if (kod.length < 1 || kod.includes("#") || kod.includes("/")) return null;
+  return `${AKIS_ON_EK}${kod}#${satir}`;
+}
+
+/** `akis://` adresini dosya adı ve fiziksel satıra çözer. Açmaz; ad bir taban adıdır. */
+export function akisAdresiCoz(isaret: string): AkisKonum | null {
+  if (typeof isaret !== "string" || !isaret.startsWith(AKIS_ON_EK)) return null;
+  const govde = isaret.slice(AKIS_ON_EK.length);
+  const kati = govde.lastIndexOf("#");
+  if (kati <= 0) return null;
+  const ham = govde.slice(0, kati);
+  const satirMetin = govde.slice(kati + 1);
+  if (!/^[1-9]\d*$/.test(satirMetin)) return null;
+  const satir = Number(satirMetin);
+  if (!Number.isSafeInteger(satir) || String(satir) !== satirMetin) return null;
+
+  if (!ham.includes("%")) {
+    return dosyaHamGuvenli(ham) ? { dosya: ham, satir } : null;
+  }
+
+  let dosya: string;
+  try {
+    dosya = decodeURIComponent(ham);
+  } catch {
+    return dosyaHamGuvenli(ham) ? { dosya: ham, satir } : null;
+  }
+  let kanonik: string;
+  try {
+    kanonik = encodeURIComponent(dosya);
+  } catch {
+    return null;
+  }
+  if (kanonik !== ham || !dosyaAdreslenebilir(dosya)) return null;
+  return { dosya, satir };
+}
+
+/**
+ * İlk 10 karakter YYYY-MM-DD ise alınan gündür. Değilse olay kaynaktan
+ * düşmez: damganın kendisi yazılır (kontrol karakteri ayıklanır, en çok 200).
+ * Gün uydurulmaz; bugünün tarihi "alındı" diye konmaz.
+ */
+function alindiAl(ts: string): string {
+  const gun = ts.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(gun)) return gun;
+  return ts.replace(/[\u0000-\u001F\u007F]/g, "").slice(0, ALINDI_HAM_UST);
+}
+
+function olayBildirimi(
+  o: AkisOlay,
+  konum: AkisKonum | undefined,
+  neden: AdresNedeni,
+): YazilamayanOlay {
+  const bildirim: YazilamayanOlay = {
+    ajan: o.ajan,
+    is: o.is,
+    ts: o.ts,
+    neden,
+  };
+  if (!konum) return bildirim;
+  if (!/[\u0000-\u001F\u007F\u2028\u2029]/.test(konum.dosya)) {
+    bildirim.dosya = konum.dosya;
+  }
+  if (Number.isSafeInteger(konum.satir) && konum.satir >= 1) {
+    bildirim.satir = konum.satir;
+  }
+  return bildirim;
+}
+
+function kaynakDenemesi(o: AkisOlay): {
+  kaynak: Kaynak | null;
+  ret: YazilamayanOlay | null;
+} {
   const konum = akisKonumu(o);
-  if (!konum || !akisDosyasiGuvenli(konum.dosya)) return null;
-  const alindi = o.ts.slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(alindi)) return null;
+  if (!konum) {
+    return { kaynak: null, ret: olayBildirimi(o, undefined, "konum yok") };
+  }
+  const isaret = akisAdresiYaz(konum.dosya, konum.satir);
+  if (!isaret) {
+    return {
+      kaynak: null,
+      ret: olayBildirimi(o, konum, "dosya adı adrese konamıyor"),
+    };
+  }
   return {
-    tur: "olcum",
-    isaret: `akis://${konum.dosya}#${konum.satir}`,
-    alindi,
+    kaynak: { tur: "olcum", isaret, alindi: alindiAl(o.ts) },
+    ret: null,
   };
 }
 
@@ -154,8 +293,8 @@ export function kemiklesmeTaslagi(bitti: AkisOlay, tum: AkisOlay[]): Olgu {
 
   const kaynak: Kaynak[] = [];
   for (const o of ilgili) {
-    const k = olayKaynagi(o);
-    if (k) kaynak.push(k);
+    const deneme = kaynakDenemesi(o);
+    if (deneme.kaynak) kaynak.push(deneme.kaynak);
   }
 
   const meta: OlguMeta = {
@@ -249,6 +388,7 @@ export function toplayiciCalistir(secenek: {
   const anlik = anlikDurum(olaylar);
   const yakinlik = yakinlikHesapla(olaylar);
   const oneriler: string[] = [];
+  const yazilamayan: YazilamayanOlay[] = [];
 
   if (kemikles) {
     const bitenler = olaylar.filter((o) => o.durum === "bitti");
@@ -258,7 +398,22 @@ export function toplayiciCalistir(secenek: {
       const key = isAnahtari(b);
       if (gorulen.has(key)) continue;
       gorulen.add(key);
-      const taslak = kemiklesmeTaslagi(b, olaylar);
+      const ilgili = isOlaylari(olaylar, b.is, b.ajan);
+      const denemeler = ilgili.map((o) => kaynakDenemesi(o));
+      const ret = denemeler.flatMap((d) => (d.ret ? [d.ret] : []));
+      // Boş veya eksik kaynak diske yazılmaz. Kapı oneriYaz değil:
+      // olgu_oner, ajan kaynak vermezse boş listeyi bilinçli yazar.
+      const tam =
+        ilgili.length > 0 && denemeler.every((d) => d.kaynak !== null);
+      const taslak = tam ? kemiklesmeTaslagi(b, olaylar) : null;
+      if (!taslak || taslak.meta.kaynak.length !== ilgili.length) {
+        yazilamayan.push(
+          ...(ret.length > 0
+            ? ret
+            : [{ ajan: b.ajan, is: b.is, ts: b.ts, neden: "konum yok" as const }]),
+        );
+        continue;
+      }
       oneriler.push(oneriYaz(taslak, kasaKok));
     }
   }
@@ -276,6 +431,7 @@ export function toplayiciCalistir(secenek: {
     anlik,
     yakinlik,
     oneriler,
+    yazilamayan,
     kayitYolu,
     olaySayisi: olaylar.length,
     atlanan,
