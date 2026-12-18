@@ -5,7 +5,7 @@ import {
   readdirSync,
   readFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { yetkiKontrol } from "./yetki.js";
 import { varsayilanAkis } from "./yollar.js";
 
@@ -151,11 +151,52 @@ export function akisBildir(
   mkdirSync(akisKok, { recursive: true });
   const ad = gunDosyaAdi(tam.ts);
   const yol = join(akisKok, ad);
+  // Boş satır sayılmaz. Bu numara MCP `line` cevabıdır, kaynak adresi değil.
+  // Adres akisOku'nun fiziksel satırıdır; boş ve bozuk satırlar da sayılır.
   const onceki = existsSync(yol)
     ? readFileSync(yol, "utf8").split(/\r?\n/).filter((l) => l.trim()).length
     : 0;
   appendFileSync(yol, JSON.stringify(tam) + "\n", "utf8");
   return { izin: true, yol, satirNo: onceki + 1 };
+}
+
+/**
+ * Okuma anının adresi. Olayın JSON alanına yazılmaz: JSON.stringify simgeyi
+ * atlar, halka tamponu da atlar. Dosya adı olayın içinden okunmaz.
+ */
+const AKIS_KONUM: unique symbol = Symbol("tugra.akisKonum");
+
+export interface AkisKonum {
+  /** Akış dizinindeki dosya adı. Dizin içermez. */
+  dosya: string;
+  /** 1 tabanlı fiziksel satır. Boş ve bozuk satırlar da sayılır. */
+  satir: number;
+}
+
+export function akisKonumu(olay: AkisOlay): AkisKonum | undefined {
+  const k = (olay as AkisOlay & { [AKIS_KONUM]?: AkisKonum })[AKIS_KONUM];
+  if (!k || typeof k.dosya !== "string") return undefined;
+  if (!Number.isInteger(k.satir) || k.satir < 1) return undefined;
+  return { dosya: k.dosya, satir: k.satir };
+}
+
+function konumBagla(olay: AkisOlay, konum: AkisKonum): void {
+  Object.defineProperty(olay, AKIS_KONUM, {
+    value: Object.freeze({ dosya: konum.dosya, satir: konum.satir }),
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+}
+
+/** Sondaki newline'ın ürettiği hayalet parçayı satır sayma. */
+function fizikselSatirlar(metin: string): string[] {
+  if (metin.length === 0) return [];
+  const satirlar = metin.split(/\r?\n/);
+  if (satirlar[satirlar.length - 1] === "" && /\r?\n$/.test(metin)) {
+    satirlar.pop();
+  }
+  return satirlar;
 }
 
 export function akisOku(akisKok = varsayilanAkis()): AkisOkumaSonuc {
@@ -169,11 +210,18 @@ export function akisOku(akisKok = varsayilanAkis()): AkisOkumaSonuc {
   let atlanan = 0;
   for (const f of dosyalar) {
     const metin = readFileSync(join(akisKok, f), "utf8");
-    for (const line of metin.split(/\r?\n/)) {
+    const satirlar = fizikselSatirlar(metin);
+    const dosya = basename(f);
+    for (let i = 0; i < satirlar.length; i++) {
+      const line = satirlar[i] ?? "";
       if (!line.trim()) continue;
       const o = satirParse(line);
-      if (o) olaylar.push(o);
-      else atlanan++;
+      if (!o) {
+        atlanan++;
+        continue;
+      }
+      konumBagla(o, { dosya, satir: i + 1 });
+      olaylar.push(o);
     }
   }
   return { olaylar, atlanan, dosyalar };

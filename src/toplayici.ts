@@ -6,13 +6,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
-import { akisOku, type AkisOlay } from "./akis.js";
+import { basename, join } from "node:path";
+import { akisKonumu, akisOku, type AkisOlay } from "./akis.js";
 import { olguDosyaMetni } from "./dosya.js";
 import { konuBelirleFromGirdi } from "./konu.js";
 import {
   slugify,
   varsayilanRafOmru,
+  type Kaynak,
   type Olgu,
   type OlguMeta,
   type Tur,
@@ -103,15 +104,37 @@ function isOlaylari(olaylar: AkisOlay[], is: string, ajan?: string): AkisOlay[] 
 }
 
 /**
+ * Adres `akis://<dosya>#<fizikselSatır>`. Dosya adı ve satır olayın
+ * gövdesinden değil, akisOku'nun bağladığı konumdan gelir. `#0` ve
+ * süzülmüş sıra yedekleri yok: konum yoksa kaynak da yok.
+ */
+function akisDosyasiGuvenli(ad: string): boolean {
+  if (ad.length < 1 || ad.length > 180) return false;
+  if (basename(ad) !== ad) return false;
+  if (!ad.endsWith(".jsonl")) return false;
+  if (ad.includes("#") || ad.includes("..")) return false;
+  if (/[\u0000-\u001F\u007F]/.test(ad)) return false;
+  if (/\s/.test(ad)) return false;
+  return true;
+}
+
+function olayKaynagi(o: AkisOlay): Kaynak | null {
+  const konum = akisKonumu(o);
+  if (!konum || !akisDosyasiGuvenli(konum.dosya)) return null;
+  const alindi = o.ts.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(alindi)) return null;
+  return {
+    tur: "olcum",
+    isaret: `akis://${konum.dosya}#${konum.satir}`,
+    alindi,
+  };
+}
+
+/**
  * durum:bitti → _oneriler/ taslağı.
  * Kasaya doğrudan YAZMAZ.
  */
-export function kemiklesmeTaslagi(
-  bitti: AkisOlay,
-  tum: AkisOlay[],
-  satirNo: number,
-  gunDosya: string,
-): Olgu {
+export function kemiklesmeTaslagi(bitti: AkisOlay, tum: AkisOlay[]): Olgu {
   const ilgili = isOlaylari(tum, bitti.is, bitti.ajan);
   const kararMi = ilgili.some((o) => o.eylem === "karar");
   const tur: Tur = kararMi ? "karar" : "olgu";
@@ -129,17 +152,10 @@ export function kemiklesmeTaslagi(
     dunya: kapsam === "dunya" ? dunya : null,
   });
 
-  const kaynak = ilgili.map((o, i) => ({
-    tur: "olcum" as const,
-    isaret: `akis://${gunDosya}#${satirNo > 0 ? satirNo : i + 1}`,
-    alindi: (o.ts ?? bitti.ts).slice(0, 10),
-  }));
-  if (kaynak.length === 0) {
-    kaynak.push({
-      tur: "olcum",
-      isaret: `akis://${gunDosya}#${satirNo}`,
-      alindi: bitti.ts.slice(0, 10),
-    });
+  const kaynak: Kaynak[] = [];
+  for (const o of ilgili) {
+    const k = olayKaynagi(o);
+    if (k) kaynak.push(k);
   }
 
   const meta: OlguMeta = {
@@ -154,7 +170,9 @@ export function kemiklesmeTaslagi(
     tarih: bitti.ts,
     guven: typeof bitti.guven === "number" ? bitti.guven : 0.6,
     raf_omru: varsayilanRafOmru(tur, kapsam === "kurum" ? "kurum" : "dunya"),
-    dogrulandi: bitti.ts.slice(0, 10),
+    // K2: taslak üretmek doğrulama değildir. Tarihi yazan bir onay yolu yok;
+    // olgu_oner da null yazar. Bitiş gününü buraya koymak "bugün doğrulandı" der.
+    dogrulandi: null,
     kaynak,
     baglar: [],
     etki: [],
@@ -197,6 +215,7 @@ export function kayitHalka(
   mkdirSync(kayitKok, { recursive: true });
   const ad = `toplayici-${new Date().toISOString().slice(0, 10)}.jsonl`;
   const yol = join(kayitKok, ad);
+  // Konum sayılmaz bir simgede durur. JSON.stringify onu halkaya yazmaz.
   const metin = olaylar.map((o) => JSON.stringify(o)).join("\n");
   appendFileSync(yol, (metin ? metin + "\n" : ""), "utf8");
 
@@ -226,7 +245,7 @@ export function toplayiciCalistir(secenek: {
   const kayitKok = secenek.kayitKok ?? varsayilanKayit();
   const kemikles = secenek.kemikles !== false;
 
-  const { olaylar, atlanan, dosyalar } = akisOku(akisKok);
+  const { olaylar, atlanan } = akisOku(akisKok);
   const anlik = anlikDurum(olaylar);
   const yakinlik = yakinlikHesapla(olaylar);
   const oneriler: string[] = [];
@@ -239,8 +258,7 @@ export function toplayiciCalistir(secenek: {
       const key = isAnahtari(b);
       if (gorulen.has(key)) continue;
       gorulen.add(key);
-      const gun = (b.ts ?? "").slice(0, 10) || dosyalar[0]?.replace(/\.jsonl$/, "") || "bilinmiyor";
-      const taslak = kemiklesmeTaslagi(b, olaylar, 0, `${gun}.jsonl`);
+      const taslak = kemiklesmeTaslagi(b, olaylar);
       oneriler.push(oneriYaz(taslak, kasaKok));
     }
   }
